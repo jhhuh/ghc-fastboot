@@ -1,0 +1,7 @@
+dist-newstyle/
+result
+.direnv/
+*.o
+*.hi
+*.snap
+*.snapshot
