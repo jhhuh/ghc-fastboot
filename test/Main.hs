@@ -11,5 +11,6 @@ expensiveList = do
 
 main :: IO ()
 main = do
-  let result = frozen "/tmp/test.snap" expensiveList
-  putStrLn $ "result length: " <> show (length result)
+  let result = frozen "/tmp/test-fastboot.snap" expensiveList
+  putStrLn $ "result: " <> show (take 5 result) <> "..."
+  putStrLn $ "length: " <> show (length result)

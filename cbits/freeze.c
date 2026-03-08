@@ -122,11 +122,40 @@ static int serialize_visitor(void *closure, uint32_t type,
 // relocation for it (it's an external pointer).
 static void fix_one_ptr(SerializeState *s, size_t field_offset) {
     StgClosure **field = (StgClosure **)(s->buffer + field_offset);
-    void *orig = UNTAG_CLOSURE(*field);
-    size_t target = lookup_addr(s, orig);
+    StgClosure *raw = *field;
+    StgClosure *orig = UNTAG_CLOSURE(raw);
+    StgWord tag = (StgWord)raw & TAG_MASK;
+
+    // Follow indirections on the original heap — the walker followed them
+    // during serialization, so the addr_map stores the final target, not
+    // any intermediate IND nodes.
+    for (;;) {
+        const StgInfoTable *info = get_itbl(orig);
+        if (info->type == IND || info->type == IND_STATIC) {
+            StgClosure *next = ((StgInd *)orig)->indirectee;
+            tag = (StgWord)next & TAG_MASK;
+            orig = UNTAG_CLOSURE(next);
+        } else if (info->type == BLACKHOLE) {
+            StgClosure *indirectee = ((StgInd *)orig)->indirectee;
+            if (indirectee != NULL) {
+                StgClosure *ind_untagged = UNTAG_CLOSURE(indirectee);
+                const StgInfoTable *ind_info = get_itbl(ind_untagged);
+                if (ind_info->type != TSO && ind_info->type != BLOCKING_QUEUE) {
+                    tag = (StgWord)indirectee & TAG_MASK;
+                    orig = ind_untagged;
+                    continue;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    size_t target = lookup_addr(s, (void *)orig);
     if (target != (size_t)-1) {
-        // Internal pointer — replace with buffer offset
-        *field = (StgClosure *)(uintptr_t)target;
+        // Internal pointer — replace with buffer offset, preserving tag
+        *field = (StgClosure *)(uintptr_t)(target | tag);
     } else {
         // External pointer (static closure, etc.) — record relocation
         record_reloc(s, field_offset, RELOC_CODE_PTR);
@@ -273,6 +302,14 @@ static void fix_internal_pointers(SerializeState *s) {
 
 StgWord fastboot_freeze_closure(Capability *cap, StgClosure *root, const char *path) {
     (void)cap;
+
+    /* Debug: inspect the root closure */
+    {
+        StgClosure *untagged = UNTAG_CLOSURE(root);
+        const StgInfoTable *info = get_itbl(untagged);
+        fprintf(stderr, "fastboot_freeze: root=%p untagged=%p info=%p type=%u\n",
+                (void *)root, (void *)untagged, (void *)untagged->header.info, info->type);
+    }
 
     SerializeState *state = serialize_state_new();
     int ret = walk_closure_graph(root, serialize_visitor, state);
