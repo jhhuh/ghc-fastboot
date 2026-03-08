@@ -56,9 +56,26 @@ int fastboot_restore_embedded(uint64_t *out_ip, uint64_t *out_sp) {
         return -1;  // no embedded snapshot
     }
 
-    // TODO: seek to snapshot, read header + regions, mmap, relocate
-    *out_ip = 0;
-    *out_sp = 0;
+    /* Seek to the embedded snapshot and read its header */
+    lseek(fd, (off_t)footer.snapshot_offset, SEEK_SET);
+
+    SnapshotHeader header;
+    if (read(fd, &header, sizeof(header)) != sizeof(header)) {
+        fprintf(stderr, "fastboot_restore_embedded: failed to read snapshot header\n");
+        close(fd);
+        return -1;
+    }
+
+    if (header.magic != FASTBOOT_MAGIC) {
+        fprintf(stderr, "fastboot_restore_embedded: bad snapshot magic\n");
+        close(fd);
+        return -1;
+    }
+
+    /* TODO: read regions, mmap them, apply relocations */
+    *out_ip = header.entry_point;
+    *out_sp = header.stack_pointer;
+
     close(fd);
     return 0;
 }

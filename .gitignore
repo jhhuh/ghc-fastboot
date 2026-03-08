@@ -6,3 +6,4 @@ result
 *.snap
 *.snapshot
 tools/measure
+tools/fastboot-embed
