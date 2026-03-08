@@ -16,6 +16,7 @@ library
     cbits/restore.c
     cbits/relocate.c
     cbits/embed.c
+    cbits/closure_walk.c
   include-dirs: cbits
 
 executable bench-minimal
