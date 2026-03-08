@@ -1,0 +1,40 @@
+cabal-version: 3.0
+name:          ghc-fastboot
+version:       0.1.0.0
+synopsis:      Snapshot/restore for instant Haskell startup
+
+library
+  exposed-modules: FastBoot
+  hs-source-dirs:  lib
+  build-depends:
+    base >= 4.18 && < 5,
+    inline-cmm
+  default-language: GHC2021
+  ghc-options: -Wall
+  c-sources:
+    cbits/capture.c
+    cbits/restore.c
+    cbits/relocate.c
+    cbits/embed.c
+  include-dirs: cbits
+
+executable bench-minimal
+  main-is: Main.hs
+  hs-source-dirs: bench/minimal
+  build-depends:
+    base >= 4.18 && < 5,
+    ghc-fastboot
+  default-language: GHC2021
+  ghc-options: -Wall -O2
+
+executable bench-mini-fzf
+  main-is: Main.hs
+  hs-source-dirs: bench/mini-fzf
+  build-depends:
+    base >= 4.18 && < 5,
+    ghc-fastboot,
+    vector,
+    text,
+    bytestring
+  default-language: GHC2021
+  ghc-options: -Wall -O2

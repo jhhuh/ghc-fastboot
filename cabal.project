@@ -1,0 +1,6 @@
+packages: .
+
+source-repository-package
+  type: git
+  location: https://github.com/jhhuh/inline-cmm.git
+  tag: 231b3ea066dde052780b624d6e22c73eba6a356e
