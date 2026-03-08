@@ -48,3 +48,11 @@
 **Why it's fast**: MAP_PRIVATE gives copy-on-write at page granularity. The 23MB snapshot is on disk, but only pages actually touched get faulted into RAM. A "hello world" touches a few hundred KB. No memcpy, no decompression, no allocation — just page faults serviced by the kernel's I/O path.
 
 **COW and fixups**: For process-level snapshots there are zero fixups (same virtual addresses). For closure-level snapshots with ASLR relocations, writing fixup values only triggers COW for the specific 4KB pages containing relocated pointers — not the entire region.
+
+## 2026-03-09: SOFT_DIRTY filtering — not useful for GHC
+
+**Hypothesis**: Using Linux SOFT_DIRTY bits to only snapshot pages dirtied during `hs_init()` would reduce the 23MB snapshot to <1MB.
+
+**Result**: 98.7% of writable pages are dirty after `hs_init()`. The GHC RTS initializes the nursery heap (6MB, 100% dirty), storage manager memory (12MB, 100% dirty), and other allocations — writing to nearly every page. SOFT_DIRTY filtering saves only ~300KB (1.3%). Not worth the complexity.
+
+**Conclusion**: The snapshot size is inherent to GHC's initialization behavior, not a filtering problem. The direct mmap approach already handles this well — the kernel only faults in pages on first access, so the 23MB on disk doesn't translate to 23MB of I/O for short-lived programs.
