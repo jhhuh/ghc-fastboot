@@ -81,6 +81,31 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
     f = NULL;
 
     /* -----------------------------------------------------------------------
+       ASLR relocation: adjust code/data pointers by code_delta.
+
+       This MUST happen BEFORE the internal pointer fixup below, because
+       the fixup loop calls get_itbl(p) which dereferences info table
+       pointers — those pointers are invalid until relocated.
+       ----------------------------------------------------------------------- */
+    {
+        uint64_t runtime_text_base = fastboot_get_text_base();
+        int64_t code_delta = 0;
+
+        // Guard against old snapshots where text_base was not set
+        if (header.text_base != 0) {
+            code_delta = (int64_t)(runtime_text_base - header.text_base);
+        }
+
+        if (code_delta != 0) {
+            fprintf(stderr, "fastboot_thaw: applying code_delta=%ld "
+                    "(snapshot_base=0x%lx runtime_base=0x%lx)\n",
+                    code_delta, header.text_base, runtime_text_base);
+        }
+
+        fastboot_apply_relocations(base, relocs, header.n_relocations, code_delta);
+    }
+
+    /* -----------------------------------------------------------------------
        Fix internal pointers.
 
        Info table pointers (first word) are still original .text addresses —

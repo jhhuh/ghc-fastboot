@@ -157,7 +157,11 @@ static void fix_one_ptr(SerializeState *s, size_t field_offset) {
         // Internal pointer — replace with buffer offset, preserving tag
         *field = (StgClosure *)(uintptr_t)(target | tag);
     } else {
-        // External pointer (static closure, etc.) — record relocation
+        // External pointer (static closure, etc.) — record relocation.
+        // NOTE: these are data pointers to static closures, not code pointers,
+        // but they shift by the same delta as code pointers since both are
+        // relative to the binary's load base. RELOC_CODE_PTR with code_delta
+        // handles both cases correctly.
         record_reloc(s, field_offset, RELOC_CODE_PTR);
     }
 }
@@ -334,6 +338,7 @@ StgWord fastboot_freeze_closure(Capability *cap, StgClosure *root, const char *p
     memset(&header, 0, sizeof(header));
     header.magic = FASTBOOT_MAGIC;
     header.version = FASTBOOT_VERSION;
+    header.text_base = fastboot_get_text_base();
     header.n_regions = 1;
     header.n_relocations = state->n_relocs;
     header.data_offset = sizeof(SnapshotHeader)

@@ -58,4 +58,10 @@ int  fastboot_restore(const char *path, uint64_t *out_ip, uint64_t *out_sp);
 int  fastboot_embed(const char *exe_path, const char *snapshot_path);
 int  fastboot_restore_embedded(uint64_t *out_ip, uint64_t *out_sp);
 
+// ASLR relocation support
+uint64_t fastboot_get_text_base(void);
+void fastboot_apply_relocations(void *snapshot_base,
+                                RelocationEntry *relocs, uint32_t n_relocs,
+                                int64_t code_delta);
+
 #endif /* FASTBOOT_H */
