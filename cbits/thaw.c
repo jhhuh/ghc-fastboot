@@ -4,20 +4,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
-#define SNAPSHOT_VA_BASE 0x420000000000ULL
+/* Forward declarations of RTS internal functions */
+extern StgCompactNFDataBlock *compactAllocateBlock(
+    Capability *cap, StgWord size, StgCompactNFDataBlock *previous);
+extern StgPtr compactFixupPointers(
+    StgCompactNFData *str, StgClosure *root);
+
+/* RTS info table symbol for clean compact regions */
+extern const StgInfoTable stg_COMPACT_NFDATA_CLEAN_info;
 
 /* --------------------------------------------------------------------------
-   Restore a closure graph from a snapshot file.
-   Returns the root closure pointer (first closure in the buffer), or NULL.
+   Restore a closure graph from a snapshot file into a GC-safe compact region.
+   Returns the root closure pointer (tagged), or NULL on failure.
    -------------------------------------------------------------------------- */
 
 StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
-    (void)cap;
 
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -48,31 +50,18 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
         }
     }
 
-    /* mmap anonymous memory for the closure data */
-    void *base = mmap(
-        (void *)SNAPSHOT_VA_BASE,
-        header.uncompressed_size,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-        -1, 0
-    );
-
-    if (base == MAP_FAILED) {
-        fprintf(stderr, "fastboot_thaw: MAP_FIXED_NOREPLACE failed, trying without\n");
-        base = mmap(NULL, header.uncompressed_size,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (base == MAP_FAILED) {
-            fprintf(stderr, "fastboot_thaw: mmap failed\n");
-            free(relocs);
-            goto fail;
-        }
+    /* Read closure data into a temporary buffer */
+    uint8_t *temp_buf = malloc(header.uncompressed_size);
+    if (!temp_buf) {
+        fprintf(stderr, "fastboot_thaw: malloc failed for %lu bytes\n",
+                (unsigned long)header.uncompressed_size);
+        free(relocs);
+        goto fail;
     }
 
-    /* Read closure data into mmap'd region */
     fseek(f, header.data_offset, SEEK_SET);
-    if (fread(base, 1, header.uncompressed_size, f) != header.uncompressed_size) {
-        munmap(base, header.uncompressed_size);
+    if (fread(temp_buf, 1, header.uncompressed_size, f) != header.uncompressed_size) {
+        free(temp_buf);
         free(relocs);
         goto fail;
     }
@@ -102,38 +91,62 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
                     code_delta, header.text_base, runtime_text_base);
         }
 
-        fastboot_apply_relocations(base, relocs, header.n_relocations, code_delta);
+        fastboot_apply_relocations(temp_buf, relocs, header.n_relocations, code_delta);
     }
+
+    free(relocs);
+    relocs = NULL;
+
+    /* -----------------------------------------------------------------------
+       Allocate a compact region block and set up the compact header.
+
+       Memory layout of the first block:
+         [ StgCompactNFDataBlock | StgCompactNFData | ... closure data ... ]
+
+       compactAllocateBlock(cap, size, NULL) allocates a block with BF_COMPACT
+       flag, adds it to g0->compact_blocks_in_import, and sets:
+         block->self = block, block->next = NULL
+         bd->free = bd->start + size
+       ----------------------------------------------------------------------- */
+    StgWord data_size = sizeof(StgCompactNFData) + header.uncompressed_size;
+    StgCompactNFDataBlock *block = compactAllocateBlock(cap, data_size, NULL);
+
+    /* Set up the StgCompactNFData closure right after the block header */
+    StgCompactNFData *str = (StgCompactNFData *)
+        ((StgWord)block + sizeof(StgCompactNFDataBlock));
+
+    /* The closure data goes right after the compact header */
+    void *data_base = (void *)((StgWord)str + sizeof(StgCompactNFData));
+
+    /* Copy closure data into the compact region */
+    memcpy(data_base, temp_buf, header.uncompressed_size);
+    free(temp_buf);
+    temp_buf = NULL;
 
     /* -----------------------------------------------------------------------
        Fix internal pointers.
 
-       Info table pointers (first word) are still original .text addresses —
-       valid for the same binary. We use get_itbl to determine closure layout,
-       then convert buffer-relative offsets back to absolute addresses.
+       Pointer fields in the buffer are buffer-relative offsets (possibly
+       with tag bits). Convert them to absolute addresses using data_base.
 
        Heuristic: if a pointer field's untagged value < uncompressed_size,
-       it's a buffer-relative offset (internal, possibly with tag bits).
-       Otherwise it's an external pointer left as-is.
-
-       Tag bits are preserved: the freeze side stores (offset | tag), so
-       we extract the tag, compute the absolute address, and re-apply it.
+       it's a buffer-relative offset. Otherwise it's an external pointer.
        ----------------------------------------------------------------------- */
 
-// Fix a single pointer field: offset|tag -> (base+offset)|tag
-#define FIX_PTR_FIELD(field_ptr) do {                                   \
-    uintptr_t _raw = (uintptr_t)(*(field_ptr));                         \
-    uintptr_t _tag = _raw & TAG_MASK;                                   \
-    uintptr_t _off = _raw & ~(uintptr_t)TAG_MASK;                      \
-    if (_off < header.uncompressed_size) {                              \
-        *(field_ptr) = (StgClosure *)((uintptr_t)base + _off + _tag);  \
-    }                                                                   \
+// Fix a single pointer field: offset|tag -> (data_base+offset)|tag
+#define FIX_PTR_FIELD(field_ptr) do {                                      \
+    uintptr_t _raw = (uintptr_t)(*(field_ptr));                            \
+    uintptr_t _tag = _raw & TAG_MASK;                                      \
+    uintptr_t _off = _raw & ~(uintptr_t)TAG_MASK;                         \
+    if (_off < header.uncompressed_size) {                                 \
+        *(field_ptr) = (StgClosure *)((uintptr_t)data_base + _off + _tag); \
+    }                                                                      \
 } while(0)
 
     {
         size_t pos = 0;
         while (pos < header.uncompressed_size) {
-            StgClosure *p = (StgClosure *)((uint8_t *)base + pos);
+            StgClosure *p = (StgClosure *)((uint8_t *)data_base + pos);
             const StgInfoTable *info = get_itbl(p);
             uint32_t type = info->type;
             size_t size = (size_t)closure_sizeW(p) * sizeof(StgWord);
@@ -218,31 +231,61 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
 
 #undef FIX_PTR_FIELD
 
-    free(relocs);
+    /* -----------------------------------------------------------------------
+       Initialize the compact region metadata.
 
-    fprintf(stderr, "fastboot_thaw: restored %zu bytes from %s at %p\n",
-            header.uncompressed_size, path, base);
+       compactFixupPointers expects:
+       - block->owner != NULL (so fixup_late sets nursery correctly)
+       - block->next == NULL (already set by compactAllocateBlock)
+       - block->self == block (already set, so no pointer adjustment needed)
+       - str to be a valid StgCompactNFData with header.info set
+       ----------------------------------------------------------------------- */
+
+    /* Initialize the StgCompactNFData closure */
+    SET_HDR((StgClosure *)str, (StgInfoTable *)&stg_COMPACT_NFDATA_CLEAN_info, CCS_SYSTEM);
+    str->totalW = 0;     /* fixup_late will recalculate */
+    str->autoBlockW = 0;
+    str->hp = NULL;      /* fixup_late will set */
+    str->hpLim = NULL;   /* fixup_late will set */
+    str->nursery = NULL;  /* fixup_late will set */
+    str->last = NULL;     /* fixup_early will set */
+    str->hash = NULL;
+    str->result = (StgClosure *)data_base;  /* root closure */
+    str->link = NULL;
+
+    /* Set block ownership — fixup_late checks this is non-NULL */
+    block->owner = str;
+
+    /* Root closure is at data_base */
+    StgClosure *root = (StgClosure *)data_base;
+
+    fprintf(stderr, "fastboot_thaw: restored %zu bytes into compact region at %p\n",
+            (size_t)header.uncompressed_size, data_base);
 
     /* Debug: inspect the root closure */
     {
-        StgClosure *root = (StgClosure *)base;
         const StgInfoTable *info = get_itbl(root);
         fprintf(stderr, "fastboot_thaw: root info=%p type=%u\n",
                 (void *)root->header.info, info->type);
-        uint32_t ptrs = info->layout.payload.ptrs;
-        uint32_t nptrs = info->layout.payload.nptrs;
-        fprintf(stderr, "fastboot_thaw: root layout ptrs=%u nptrs=%u\n", ptrs, nptrs);
-        for (uint32_t i = 0; i < ptrs && i < 4; i++) {
-            fprintf(stderr, "fastboot_thaw: root payload[%u]=%p\n",
-                    i, (void *)root->payload[i]);
-        }
     }
 
-    /* Root closure is at the start of the buffer.
-       Tag the pointer for GHC's pointer tagging convention:
+    /* -----------------------------------------------------------------------
+       Call compactFixupPointers to finalize the compact region.
+
+       This function:
+       1. fixup_early: finds the last block (trivial, we have one block)
+       2. maybe_fixup_internal_pointers: skipped because block->self == block
+       3. fixup_late: sets up nursery/hp/hpLim/totalW, sets block->owner = str
+       4. Moves block from g0->compact_blocks_in_import to g0->compact_objects
+
+       After this call, the GC knows about our block and treats it as opaque
+       (BF_COMPACT flag). No segfault when GC encounters pointers into it.
+       ----------------------------------------------------------------------- */
+    compactFixupPointers(str, root);
+
+    /* Tag the root pointer for GHC's pointer tagging convention:
        constructors get tag = min(con_tag+1, TAG_MASK). */
     {
-        StgClosure *root = (StgClosure *)base;
         const StgInfoTable *rinfo = get_itbl(root);
         StgWord rtag = 0;
         if (rinfo->type >= CONSTR && rinfo->type <= CONSTR_NOCAF) {
