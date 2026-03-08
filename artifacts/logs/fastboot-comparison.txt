@@ -1,0 +1,30 @@
+warning: Git tree '/home/jhhuh/Sync/proj/ghc-fastboot' is dirty
+=== GHC Fastboot Benchmark ===
+
+Up to date
+--- hyperfine comparison ---
+Benchmark 1: true
+  Time (mean ± σ):     707.6 µs ±  42.9 µs    [User: 367.7 µs, System: 239.2 µs]
+  Range (min … max):   618.8 µs … 977.7 µs    4262 runs
+ 
+Benchmark 2: haskell-minimal
+  Time (mean ± σ):      12.8 ms ±   1.5 ms    [User: 1.0 ms, System: 2.0 ms]
+  Range (min … max):    11.5 ms …  16.4 ms    203 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
+ 
+Benchmark 3: haskell-mini-fzf
+  Time (mean ± σ):      15.7 ms ±   6.8 ms    [User: 5.0 ms, System: 6.3 ms]
+  Range (min … max):    12.1 ms …  38.6 ms    239 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
+ 
+Benchmark 4: haskell-frozen
+  Time (mean ± σ):      13.2 ms ±   1.7 ms    [User: 1.2 ms, System: 3.1 ms]
+  Range (min … max):    11.6 ms …  17.4 ms    250 runs
+ 
+Summary
+  true ran
+   18.02 ± 2.32 times faster than haskell-minimal
+   18.62 ± 2.59 times faster than haskell-frozen
+   22.16 ± 9.67 times faster than haskell-mini-fzf

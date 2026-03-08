@@ -1,34 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Baseline Boot Time Measurements ==="
+echo "=== GHC Fastboot Benchmark ==="
 echo ""
 
-MEASURE="./tools/measure"
-
-# Build measure tool
-gcc -O2 -o "$MEASURE" tools/measure.c
-
-# Build Haskell benchmarks
-nix develop -c cabal build bench-minimal bench-mini-fzf 2>/dev/null
+# Build
+nix develop -c cabal build bench-minimal bench-mini-fzf bench-minimal-frozen 2>/dev/null
 
 MINIMAL=$(nix develop -c cabal list-bin bench-minimal 2>/dev/null)
 MINIFZF=$(nix develop -c cabal list-bin bench-mini-fzf 2>/dev/null)
+FROZEN=$(nix develop -c cabal list-bin bench-minimal-frozen 2>/dev/null)
 
-echo "--- bench-minimal (10 runs) ---"
-for i in $(seq 1 10); do
-    $MEASURE "$MINIMAL"
-done
+# Pre-create the snapshot for bench-minimal-frozen
+# First run creates the snapshot file
+rm -f /tmp/bench-frozen.snap
+"$FROZEN" > /dev/null 2>&1
 
-echo ""
-echo "--- bench-mini-fzf (10 runs) ---"
-for i in $(seq 1 10); do
-    $MEASURE "$MINIFZF"
-done
-
-echo ""
 echo "--- hyperfine comparison ---"
-hyperfine -N --warmup 5 \
-    "$MINIMAL" \
-    "$MINIFZF" \
-    "$(type -P true)"
+hyperfine -N --warmup 10 --min-runs 50 \
+    -n 'true'           "$(type -P true)" \
+    -n 'haskell-minimal' "$MINIMAL" \
+    -n 'haskell-mini-fzf' "$MINIFZF" \
+    -n 'haskell-frozen'  "$FROZEN"
