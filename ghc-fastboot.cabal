@@ -17,6 +17,7 @@ library
     cbits/relocate.c
     cbits/embed.c
     cbits/closure_walk.c
+    cbits/freeze.c
   include-dirs: cbits
 
 executable bench-minimal
@@ -37,5 +38,14 @@ executable bench-mini-fzf
     vector,
     text,
     bytestring
+  default-language: GHC2021
+  ghc-options: -Wall -O2
+
+executable test-fastboot
+  main-is: Main.hs
+  hs-source-dirs: test
+  build-depends:
+    base >= 4.18 && < 5,
+    ghc-fastboot
   default-language: GHC2021
   ghc-options: -Wall -O2
