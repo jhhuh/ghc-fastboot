@@ -84,7 +84,7 @@ candidate for both extremes:
 
 But the RTS architecture prevents exploiting these properties.
 
-## Compact Regions: The Back Door
+## Compact Regions and External Memory Registration
 
 ### History
 
@@ -98,10 +98,10 @@ traversal — put them in a compact region, and the GC treats them as a single
 opaque object instead of tracing through millions of entries.
 
 The `importCompact`/`exportCompact` API was added for serializing compact
-regions (originally motivated by HPC and RDMA use cases), but the obvious
-extension to fast startup or persistent memoization was never explored publicly.
-Compact region development has been largely stalled since its initial
-implementation.
+regions (originally motivated by HPC and RDMA use cases), but no higher-level
+API for general-purpose external memory registration was ever built on top of
+this machinery. Compact region development has been largely stalled since its
+initial implementation.
 
 ### How compact regions work internally
 
@@ -171,11 +171,10 @@ simply marks the block as `BF_EVACUATED` and links the entire compact region
 into the target generation's `compact_objects` list. The contents are completely
 opaque to the GC.
 
-### The unexposed API: registering external memory
+### Using compact region internals for external memory registration
 
-The compact region import path provides exactly the mechanism needed for
-external heap registration. Two C functions in `rts/sm/CNF.c` do the heavy
-lifting:
+The compact region import path provides the mechanism needed for external heap
+registration. Two C functions in `rts/sm/CNF.c` do the heavy lifting:
 
 ```c
 // Allocate a block with BF_COMPACT flag, registered with the GC
@@ -193,21 +192,33 @@ StgPtr compactFixupPointers(
 );
 ```
 
-These functions are present in the RTS and can be linked from C code via
-`extern` declarations, but they are:
+These C functions follow GHC's standard three-tier API architecture:
 
-1. **Not declared in any public header** — you must provide your own declarations
-2. **Not documented** anywhere in GHC's user guide or wiki
-3. **Only accessible from Cmm** for the full import flow (the Cmm primops
-   `stg_compactAllocateBlockzh` and `stg_compactFixupPointerszh` are the intended
-   entry points, but these require writing Cmm code)
+| Tier | What | Where | Accessible from |
+|------|------|-------|-----------------|
+| Public C API | `allocate()`, `performGC()`, etc. | `rts/include/` headers, exported in `.so` | C, Haskell via FFI |
+| STG Primops | `stg_compactAllocateBlockzh`, etc. | `rts/include/stg/MiscClosures.h`, exported in `.so` | Cmm, Haskell via `foreign import prim` |
+| Internal C | `compactAllocateBlock`, etc. | `rts/sm/CNF.h` (not shipped), `visibility(hidden)` | RTS internals only |
+
+The C-level functions sit in Tier 3 alongside ~500 other internal functions
+(`GarbageCollect`, `nonmovingAllocate`, `stmStartTransaction`, etc.). This is
+not unusual — it is the standard GHC RTS design. The public entry points are
+the Cmm primops in Tier 2, which are what `GHC.Compact.Serialized.importCompact`
+uses internally.
+
+For C code that statically links with the RTS (as ghc-fastboot does), the Tier 3
+symbols are accessible via `extern` declarations because they have global linkage
+in the static library (`libHSrts.a`). No header ships with installed GHC, so
+callers must provide their own declarations.
 
 The combination of `compactAllocateBlock` (which sets `BF_COMPACT` on the
 `bdescr`) and `compactFixupPointers` (which moves the block from
-`g0->compact_blocks_in_import` to `g0->compact_objects`) is the *only* way to
-register external memory with GHC's GC without modifying the RTS itself.
+`g0->compact_blocks_in_import` to `g0->compact_objects`) is the mechanism used
+to register memory with GHC's GC as an opaque region.
 
-This combination is not exposed through any Haskell API. The public
+The gap is not that these functions are hidden — they follow the standard RTS
+visibility model. The gap is that no higher-level Haskell API exists for
+general-purpose external memory registration. The public
 `GHC.Compact.Serialized.importCompact` function wraps these calls, but it
 requires data to be formatted as a serialized compact region (with proper
 `StgCompactNFDataBlock` headers in each chunk). It does not accept arbitrary
@@ -303,9 +314,11 @@ in the same binary.
 
 ## What GHC Needs: A Public External Heap API
 
-The compact region import protocol works but is a hack — it abuses internal APIs
-to achieve something that should be a first-class capability. GHC would benefit
-from a public API for registering external memory regions with the GC.
+The compact region import mechanism can be repurposed for external memory
+registration, but this requires working at the Cmm primop level or statically
+linking against internal RTS symbols — both of which are fragile and
+unsupported. The underlying machinery is solid; what is missing is a
+purpose-built Haskell API for registering arbitrary memory with the GC.
 
 ### Proposed API sketch
 
