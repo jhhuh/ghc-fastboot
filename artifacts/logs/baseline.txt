@@ -1,0 +1,54 @@
+=== Baseline Boot Time Measurements ===
+
+tools/measure.c: In function ‘main’:
+tools/measure.c:21:9: warning: ignoring return value of ‘freopen’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+   21 |         freopen("/dev/null", "w", stdout);
+      |         ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Up to date
+--- bench-minimal (10 runs) ---
+11.983 ms
+11.758 ms
+11.830 ms
+11.712 ms
+11.789 ms
+11.725 ms
+11.778 ms
+11.868 ms
+11.650 ms
+11.680 ms
+
+--- bench-mini-fzf (10 runs) ---
+12.680 ms
+12.708 ms
+12.354 ms
+12.242 ms
+12.254 ms
+12.293 ms
+12.399 ms
+12.308 ms
+12.351 ms
+13.037 ms
+
+--- hyperfine comparison ---
+Benchmark 1: /home/jhhuh/Sync/proj/ghc-fastboot/dist-newstyle/build/x86_64-linux/ghc-9.6.6/ghc-fastboot-0.1.0.0/x/bench-minimal/build/bench-minimal/bench-minimal
+  Time (mean ± σ):      12.4 ms ±   1.0 ms    [User: 0.9 ms, System: 1.6 ms]
+  Range (min … max):    11.5 ms …  16.5 ms    253 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
+ 
+Benchmark 2: /home/jhhuh/Sync/proj/ghc-fastboot/dist-newstyle/build/x86_64-linux/ghc-9.6.6/ghc-fastboot-0.1.0.0/x/bench-mini-fzf/build/bench-mini-fzf/bench-mini-fzf
+  Time (mean ± σ):      12.6 ms ±   1.0 ms    [User: 3.8 ms, System: 4.8 ms]
+  Range (min … max):    12.2 ms …  23.8 ms    236 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
+ 
+Benchmark 3: /nix/store/f8bb29v1w8mhkkxc15xan6mxvbkcbg3s-coreutils-9.5/bin/true
+  Time (mean ± σ):     718.2 µs ±  42.9 µs    [User: 368.1 µs, System: 247.1 µs]
+  Range (min … max):   636.5 µs … 1081.0 µs    3186 runs
+ 
+  Warning: Statistical outliers were detected. Consider re-running this benchmark on a quiet system without any interferences from other programs. It might help to use the '--warmup' or '--prepare' options.
+ 
+Summary
+  /nix/store/f8bb29v1w8mhkkxc15xan6mxvbkcbg3s-coreutils-9.5/bin/true ran
+   17.24 ± 1.77 times faster than /home/jhhuh/Sync/proj/ghc-fastboot/dist-newstyle/build/x86_64-linux/ghc-9.6.6/ghc-fastboot-0.1.0.0/x/bench-minimal/build/bench-minimal/bench-minimal
+   17.59 ± 1.79 times faster than /home/jhhuh/Sync/proj/ghc-fastboot/dist-newstyle/build/x86_64-linux/ghc-9.6.6/ghc-fastboot-0.1.0.0/x/bench-mini-fzf/build/bench-mini-fzf/bench-mini-fzf

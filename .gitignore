@@ -5,3 +5,4 @@ result
 *.hi
 *.snap
 *.snapshot
+tools/measure
