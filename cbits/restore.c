@@ -98,39 +98,41 @@ int fastboot_restore_embedded(uint64_t *out_ip, uint64_t *out_sp) {
    on the temporary stack. Allocated with mmap so it survives stack switch. */
 typedef struct {
     SnapshotHeader header;
-    SnapshotRegion *regions;
-    uint8_t        *data;       /* all region data concatenated */
+    SnapshotRegion *regions;    /* points into file_map */
+    int             fd;         /* binary file descriptor */
+    off_t           snap_base;  /* offset of snapshot within binary */
 } RestoreContext;
 
 /* This function runs on the temporary stack. It must not return. */
 static void __attribute__((noreturn, used))
 do_restore(RestoreContext *ctx) {
-    /* Restore all memory regions at their original virtual addresses */
+    /* Restore all memory regions by mmap'ing directly from the file.
+       No memcpy — the kernel pages in data lazily on first access.
+       MAP_PRIVATE gives copy-on-write semantics for any modifications. */
     for (uint32_t i = 0; i < ctx->header.n_regions; i++) {
         void *target = (void *)(uintptr_t)ctx->regions[i].addr;
         uint64_t size = ctx->regions[i].size;
-        uint8_t *src = ctx->data + ctx->regions[i].offset;
+        /* file_offset is absolute within the snapshot file, but our snapshot
+           is embedded at snap_base within the binary */
+        off_t file_off = ctx->snap_base + (off_t)ctx->regions[i].file_offset;
 
-        /* Create a writable mapping at the target address.
-           MAP_FIXED replaces whatever was there. */
         void *mapped = mmap(target, size,
                             PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-                            -1, 0);
+                            MAP_PRIVATE | MAP_FIXED,
+                            ctx->fd, file_off);
         if (mapped == MAP_FAILED) {
             const char msg[] = "fastboot: MAP_FIXED failed during restore\n";
             write(2, msg, sizeof(msg) - 1);
             _exit(1);
         }
 
-        /* Copy saved data */
-        memcpy(target, src, size);
-
-        /* Restore original permissions */
+        /* Restore original permissions if not rw- */
         if (ctx->regions[i].perms != (PROT_READ | PROT_WRITE)) {
             mprotect(target, size, ctx->regions[i].perms);
         }
     }
+
+    close(ctx->fd);
 
     /* The original BSS segment is now restored. The global g_snapshot_env
        (in capture.c, at the address stored in header.entry_point) is valid.
@@ -144,43 +146,41 @@ do_restore(RestoreContext *ctx) {
    This function does not return on success. */
 static int restore_process_from_fd(int fd, off_t snapshot_start,
                                    off_t file_size) {
-    /* mmap the entire binary file. We can't mmap just the snapshot section
-       because mmap's offset must be page-aligned and the snapshot is
-       appended at an arbitrary offset. The kernel lazily pages in only
-       the pages we actually touch. */
-    uint8_t *file_map = mmap(NULL, (size_t)file_size, PROT_READ,
-                             MAP_PRIVATE, fd, 0);
-    if (file_map == MAP_FAILED) return -1;
-    close(fd);
+    (void)file_size;
 
-    uint8_t *snap = file_map + snapshot_start;
-
-    /* Parse header from mmap'd view */
-    SnapshotHeader *header = (SnapshotHeader *)snap;
-    if (header->magic != FASTBOOT_MAGIC)
+    /* Read header via pread (small, no alignment issue) */
+    SnapshotHeader header;
+    if (pread(fd, &header, sizeof(header), snapshot_start) != sizeof(header))
         return -1;
-    if (!(header->flags & SNAPSHOT_FLAG_PROCESS))
+    if (header.magic != FASTBOOT_MAGIC)
+        return -1;
+    if (!(header.flags & SNAPSHOT_FLAG_PROCESS))
         return -1;
 
-    uint32_t n_regions = header->n_regions;
+    uint32_t n_regions = header.n_regions;
     if (n_regions == 0 || n_regions > 256)
         return -1;
 
-    /* Pointers into the mmap'd view */
-    SnapshotRegion *regions = (SnapshotRegion *)(snap + sizeof(SnapshotHeader));
-    uint8_t *data = snap + header->data_offset;
-
-    /* Build context on mmap'd anonymous memory (survives stack switch) */
-    size_t ctx_alloc = sizeof(RestoreContext);
+    /* Read region metadata via pread */
+    size_t regions_size = n_regions * sizeof(SnapshotRegion);
+    size_t ctx_alloc = sizeof(RestoreContext) + regions_size;
     void *ctx_mem = mmap(NULL, ctx_alloc,
                          PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ctx_mem == MAP_FAILED) return -1;
 
     RestoreContext *ctx = (RestoreContext *)ctx_mem;
-    ctx->header = *header;
-    ctx->regions = regions;
-    ctx->data = data;
+    ctx->header = header;
+    ctx->regions = (SnapshotRegion *)((uint8_t *)ctx_mem + sizeof(RestoreContext));
+    ctx->fd = fd;
+    ctx->snap_base = snapshot_start;
+
+    off_t regions_offset = snapshot_start + sizeof(SnapshotHeader);
+    if (pread(fd, ctx->regions, regions_size, regions_offset)
+        != (ssize_t)regions_size) {
+        munmap(ctx_mem, ctx_alloc);
+        return -1;
+    }
 
     /* Allocate a temporary stack. We need to be off the original stack
        before we MAP_FIXED over it. */

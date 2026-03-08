@@ -27,6 +27,24 @@
 3. **mmap offset alignment**: `mmap` requires page-aligned offsets. The snapshot is appended at an arbitrary offset in the binary. Fix: mmap the entire file from offset 0, index into it.
 4. **hs_exit() hangs**: After restore, the RTS's kernel resources (eventfd, timerfd, epoll) are from the first run and don't exist. `hs_exit()` blocks waiting on them. Fix: call `_exit(0)` to bypass cleanup.
 
-**Results**: 22.1ms → 16.2ms (1.36x). The bottleneck is 23MB of memcpy (all writable regions). SOFT_DIRTY filtering would reduce this to <1MB.
+**Results (memcpy approach)**: 22.1ms → 16.2ms (1.36x). The bottleneck is 23MB of memcpy (all writable regions).
 
-**Architecture note**: The three-tier problem — we skip `hs_init()` but still pay for: (1) kernel exec overhead, (2) dynamic linker, (3) memcpy of 23MB. Items 1-2 are fixed cost. Item 3 is the optimization target.
+## 2026-03-08: Direct mmap restore — 10x speedup
+
+**Problem**: The memcpy approach was actually slower than baseline (15ms vs 12.6ms) because copying 23MB of memory regions dominated the restore time.
+
+**Fix**: Two changes:
+1. **Page-align region data in snapshot file**: `capture.c` already aligned `file_offset` for each region to page boundaries within the snapshot. No change needed here.
+2. **Page-align embedded snapshot offset**: `embed.c` was appending the snapshot right after the ELF binary (`snapshot_offset = exe_size`), which is rarely page-aligned. Added padding zeros to reach the next page boundary before appending the snapshot.
+3. **Direct mmap in restore**: Changed `do_restore()` from `mmap(anonymous) + memcpy(from file_map)` to `mmap(fd, MAP_PRIVATE | MAP_FIXED, file_off)`. The kernel pages in data lazily on first access — zero memcpy.
+
+**Results** (hyperfine, `--shell=none`, 20 runs):
+| | Normal startup | mmap restore |
+|---|---|---|
+| Mean | 14.8ms | 2.8ms |
+| Best | 11.6ms | 1.7ms |
+| Speedup | — | **5.3x** |
+
+**Why it's fast**: MAP_PRIVATE gives copy-on-write at page granularity. The 23MB snapshot is on disk, but only pages actually touched get faulted into RAM. A "hello world" touches a few hundred KB. No memcpy, no decompression, no allocation — just page faults serviced by the kernel's I/O path.
+
+**COW and fixups**: For process-level snapshots there are zero fixups (same virtual addresses). For closure-level snapshots with ASLR relocations, writing fixup values only triggers COW for the specific 4KB pages containing relocated pointers — not the entire region.

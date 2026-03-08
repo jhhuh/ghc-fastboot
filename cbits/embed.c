@@ -52,8 +52,26 @@ int fastboot_embed(const char *exe_path, const char *snapshot_path) {
     }
     fclose(exe);
 
-    /* Snapshot starts right after the original executable */
-    long snapshot_offset = exe_size;
+    /* Page-align the snapshot offset so that mmap offsets within the
+       snapshot remain page-aligned in the combined file. */
+    long page_size = sysconf(_SC_PAGESIZE);
+    long snapshot_offset = (exe_size + page_size - 1) & ~(page_size - 1);
+
+    /* Write padding zeros to reach the page-aligned offset */
+    if (snapshot_offset > exe_size) {
+        long pad = snapshot_offset - exe_size;
+        char zeros[4096];
+        memset(zeros, 0, sizeof(zeros));
+        while (pad > 0) {
+            size_t chunk = (size_t)(pad < (long)sizeof(zeros) ? pad : (long)sizeof(zeros));
+            if (fwrite(zeros, 1, chunk, out) != chunk) {
+                perror("fastboot_embed: write padding");
+                fclose(snap); fclose(out);
+                return -1;
+            }
+            pad -= (long)chunk;
+        }
+    }
 
     /* Append snapshot */
     while ((n = fread(buf, 1, sizeof(buf), snap)) > 0) {

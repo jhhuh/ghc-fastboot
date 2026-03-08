@@ -354,7 +354,7 @@ StgWord fastboot_freeze_closure(Capability *cap, StgClosure *root, const char *p
     region.addr = 0;  // assigned at restore time
     region.size = state->buffer_used;
     region.perms = 0;  // PROT_READ | PROT_WRITE at restore
-    region.offset = 0;
+    region.file_offset = 0;
     fwrite(&region, sizeof(region), 1, f);
 
     fwrite(state->relocs, sizeof(RelocationEntry), state->n_relocs, f);

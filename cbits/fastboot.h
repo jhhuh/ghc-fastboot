@@ -35,7 +35,8 @@ typedef struct {
     uint64_t addr;       // virtual address
     uint64_t size;       // region size in bytes
     uint32_t perms;      // mmap permissions (PROT_READ | PROT_WRITE | ...)
-    uint32_t offset;     // offset into page data blob
+    uint32_t _pad;
+    uint64_t file_offset; // absolute offset in file (page-aligned for mmap)
 } SnapshotRegion;
 
 typedef struct {

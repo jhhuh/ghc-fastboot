@@ -90,7 +90,7 @@ static int read_maps(SnapshotRegion *regions, int max_regions) {
         regions[count].addr = start;
         regions[count].size = end - start;
         regions[count].perms = perms;
-        regions[count].offset = 0;  /* filled in below */
+        regions[count].file_offset = 0;  /* filled in below */
         count++;
     }
 
@@ -110,13 +110,21 @@ static int fastboot_capture_process(const char *path) {
         return -1;
     }
 
-    /* Calculate data offsets and total size */
-    uint64_t data_offset = sizeof(SnapshotHeader)
-                         + (uint64_t)n_regions * sizeof(SnapshotRegion);
+    /* Calculate page-aligned file offsets for each region.
+       Each region's data must start at a page-aligned offset in the file
+       so we can mmap it directly at restore time (zero memcpy). */
+    long page_size = sysconf(_SC_PAGESIZE);
+    uint64_t metadata_size = sizeof(SnapshotHeader)
+                           + (uint64_t)n_regions * sizeof(SnapshotRegion);
+    uint64_t file_pos = metadata_size;
     uint64_t total_data = 0;
 
     for (int i = 0; i < n_regions; i++) {
-        regions[i].offset = (uint32_t)total_data;
+        /* Align to page boundary */
+        file_pos = (file_pos + (uint64_t)page_size - 1)
+                 & ~((uint64_t)page_size - 1);
+        regions[i].file_offset = file_pos;
+        file_pos += regions[i].size;
         total_data += regions[i].size;
     }
 
@@ -131,38 +139,42 @@ static int fastboot_capture_process(const char *path) {
     header.entry_point = (uint64_t)(uintptr_t)&g_snapshot_env;
     header.stack_pointer = 0;
     header.text_base = fastboot_get_text_base();
-    header.data_offset = data_offset;
+    header.data_offset = regions[0].file_offset;
     header.data_size = total_data;
     header.uncompressed_size = total_data;
 
     /* Write snapshot file */
-    FILE *f = fopen(path, "wb");
-    if (!f) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
         fprintf(stderr, "fastboot_capture_process: cannot open %s: %s\n",
                 path, strerror(errno));
         return -1;
     }
 
-    if (fwrite(&header, sizeof(header), 1, f) != 1) goto fail;
-    if (fwrite(regions, sizeof(SnapshotRegion), n_regions, f) != (size_t)n_regions)
-        goto fail;
+    if (write(fd, &header, sizeof(header)) != sizeof(header)) goto fail_fd;
+    if (write(fd, regions, (size_t)n_regions * sizeof(SnapshotRegion))
+        != (ssize_t)((size_t)n_regions * sizeof(SnapshotRegion))) goto fail_fd;
 
-    /* Write region data — read directly from live process memory */
+    /* Write each region's data at its page-aligned offset */
     for (int i = 0; i < n_regions; i++) {
-        if (fwrite((void *)(uintptr_t)regions[i].addr,
-                   1, regions[i].size, f) != regions[i].size)
-            goto fail;
+        /* Seek to the page-aligned offset (pwrite would also work) */
+        if (lseek(fd, (off_t)regions[i].file_offset, SEEK_SET) < 0)
+            goto fail_fd;
+        /* Write region data directly from live process memory */
+        ssize_t written = write(fd, (void *)(uintptr_t)regions[i].addr,
+                                regions[i].size);
+        if (written != (ssize_t)regions[i].size) goto fail_fd;
     }
 
-    fclose(f);
+    close(fd);
 
     fprintf(stderr, "fastboot_capture_process: wrote %d regions (%lu bytes) to %s\n",
             n_regions, (unsigned long)total_data, path);
     return 0;
 
-fail:
+fail_fd:
     fprintf(stderr, "fastboot_capture_process: write error: %s\n", strerror(errno));
-    fclose(f);
+    close(fd);
     return -1;
 }
 
