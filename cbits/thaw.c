@@ -103,12 +103,14 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
        Memory layout of the first block:
          [ StgCompactNFDataBlock | StgCompactNFData | ... closure data ... ]
 
-       compactAllocateBlock(cap, size, NULL) allocates a block with BF_COMPACT
-       flag, adds it to g0->compact_blocks_in_import, and sets:
-         block->self = block, block->next = NULL
-         bd->free = bd->start + size
+       compactAllocateBlock(cap, size, NULL) allocates BLOCK_ROUND_UP(size)
+       bytes starting at the block base.  The size must include ALL data
+       from the block base: the StgCompactNFDataBlock header, the
+       StgCompactNFData closure, and the user closure data.
        ----------------------------------------------------------------------- */
-    StgWord data_size = sizeof(StgCompactNFData) + header.uncompressed_size;
+    StgWord data_size = sizeof(StgCompactNFDataBlock)
+                      + sizeof(StgCompactNFData)
+                      + header.uncompressed_size;
     StgCompactNFDataBlock *block = compactAllocateBlock(cap, data_size, NULL);
 
     /* Set up the StgCompactNFData closure right after the block header */
@@ -259,16 +261,6 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
     /* Root closure is at data_base */
     StgClosure *root = (StgClosure *)data_base;
 
-    fprintf(stderr, "fastboot_thaw: restored %zu bytes into compact region at %p\n",
-            (size_t)header.uncompressed_size, data_base);
-
-    /* Debug: inspect the root closure */
-    {
-        const StgInfoTable *info = get_itbl(root);
-        fprintf(stderr, "fastboot_thaw: root info=%p type=%u\n",
-                (void *)root->header.info, info->type);
-    }
-
     /* -----------------------------------------------------------------------
        Call compactFixupPointers to finalize the compact region.
 
@@ -289,7 +281,7 @@ StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
         const StgInfoTable *rinfo = get_itbl(root);
         StgWord rtag = 0;
         if (rinfo->type >= CONSTR && rinfo->type <= CONSTR_NOCAF) {
-            StgHalfWord con_tag = GET_TAG(root);  /* 0-based constructor tag */
+            StgHalfWord con_tag = GET_TAG(root);  /* constructor tag from info table */
             rtag = ((StgWord)con_tag < TAG_MASK) ? con_tag + 1 : TAG_MASK;
         }
         return (StgClosure *)((uintptr_t)root + rtag);
