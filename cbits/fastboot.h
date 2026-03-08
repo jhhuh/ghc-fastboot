@@ -7,6 +7,9 @@
 #define FASTBOOT_MAGIC 0x4748435F534E4150ULL  /* "GHC_SNAP" */
 #define FASTBOOT_VERSION 1
 
+/* Snapshot flags */
+#define SNAPSHOT_FLAG_PROCESS   0x01  /* process-level snapshot (vs closure) */
+
 // Snapshot file layout:
 // [SnapshotHeader]
 // [SnapshotRegion x n_regions]
@@ -19,8 +22,8 @@ typedef struct {
     uint32_t n_regions;
     uint32_t n_relocations;
     uint32_t flags;              // reserved
-    uint64_t entry_point;        // instruction pointer to resume at
-    uint64_t stack_pointer;      // stack pointer to restore
+    uint64_t entry_point;        // closure: unused; process: jmp_buf address
+    uint64_t stack_pointer;      // closure: unused; process: reserved
     uint64_t text_base;          // .text base address at snapshot time
     uint8_t  binary_hash[32];    // SHA-256 of the binary for safety check
     uint64_t data_offset;        // offset to page data
@@ -52,11 +55,15 @@ typedef struct {
     uint64_t magic;            // FASTBOOT_MAGIC
 } EmbedFooter;
 
-// API
+// Per-expression closure snapshot API
 int  fastboot_capture(const char *path, void *root, uint64_t ip, uint64_t sp);
 int  fastboot_restore(const char *path, uint64_t *out_ip, uint64_t *out_sp);
 int  fastboot_embed(const char *exe_path, const char *snapshot_path);
 int  fastboot_restore_embedded(uint64_t *out_ip, uint64_t *out_sp);
+
+// Process-level snapshot API
+int  fastboot_snapshot_here(const char *path);
+void fastboot_early_init(void);
 
 // ASLR relocation support
 uint64_t fastboot_get_text_base(void);

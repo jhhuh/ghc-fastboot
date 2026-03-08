@@ -8,12 +8,14 @@
 module FastBoot
   ( frozen
   , snapshotHere
+  , exitImmediately
   ) where
 
 import GHC.Exts (Addr#, Int#, Any, isTrue#, (==#), unsafeCoerce#)
 import GHC.Ptr (Ptr(..))
 import System.IO.Unsafe (unsafePerformIO)
 import Foreign.C.String (withCString)
+import Foreign.C.Types (CInt(..))
 import System.Directory (doesFileExist)
 import Language.Haskell.Inline.Cmm (include, verbatim)
 
@@ -65,6 +67,35 @@ frozen path action = unsafePerformIO $ do
           then pure result
           else error "FastBoot.frozen: freeze failed"
 
--- | Process-level snapshot point (milestone 3).
-snapshotHere :: IO ()
-snapshotHere = error "FastBoot.snapshotHere: not yet implemented (milestone 3)"
+-- | Process-level snapshot point.
+-- First run: captures all writable process memory to a snapshot file,
+-- then continues execution normally.
+-- Subsequent runs (with embedded snapshot): execution resumes here,
+-- skipping hs_init() and everything before this call.
+--
+-- Usage:
+--   1. Build your program with snapshotHere early in main
+--   2. Run it once to generate the snapshot file
+--   3. Embed the snapshot: fastboot-embed <exe> <snapshot>
+--   4. Subsequent runs skip RTS init and resume at snapshotHere
+-- | Returns True if restored from snapshot, False if just captured.
+snapshotHere :: FilePath -> IO Bool
+snapshotHere path = do
+  withCString path $ \cpath -> do
+    ret <- c_fastboot_snapshot_here cpath
+    case ret of
+      0 -> return False  -- captured
+      1 -> return True   -- restored
+      _ -> error "FastBoot.snapshotHere: snapshot failed"
+
+-- | Call after all work is done in a restored process.
+-- hs_exit() hangs after restore because the RTS's kernel resources
+-- (eventfd, timerfd, epoll) are invalid. This bypasses cleanup.
+exitImmediately :: IO ()
+exitImmediately = c_exit 0
+
+foreign import ccall "fastboot_snapshot_here"
+  c_fastboot_snapshot_here :: Ptr a -> IO CInt
+
+foreign import ccall "_exit"
+  c_exit :: CInt -> IO ()
