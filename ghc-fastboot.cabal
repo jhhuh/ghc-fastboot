@@ -20,7 +20,9 @@ library
     cbits/closure_walk.c
     cbits/freeze.c
     cbits/thaw.c
+    cbits/heap_region.c
     cbits/setjmp_raw.S
+    cbits/embed_section.S
   include-dirs: cbits
 
 executable bench-minimal
@@ -30,19 +32,30 @@ executable bench-minimal
     base >= 4.18 && < 5,
     ghc-fastboot
   default-language: GHC2021
-  ghc-options: -Wall -O2
+  ghc-options: -Wall -O2 "-with-rtsopts=-V0"
 
 executable bench-mini-fzf
   main-is: Main.hs
   hs-source-dirs: bench/mini-fzf
   build-depends:
     base >= 4.18 && < 5,
+    deepseq,
+    vector,
+    text
+  default-language: GHC2021
+  ghc-options: -Wall -O2 "-with-rtsopts=-V0"
+
+executable bench-mini-fzf-frozen
+  main-is: Main.hs
+  hs-source-dirs: bench/mini-fzf-frozen
+  build-depends:
+    base >= 4.18 && < 5,
+    deepseq,
     ghc-fastboot,
     vector,
-    text,
-    bytestring
+    text
   default-language: GHC2021
-  ghc-options: -Wall -O2
+  ghc-options: -Wall -O2 "-with-rtsopts=-V0" -optl -fuse-ld=bfd -optl -Wl,--undefined=_fastboot_section_anchor -optl -Wl,-T,fastboot.ld
 
 executable bench-minimal-frozen
   main-is: Main.hs
@@ -52,7 +65,7 @@ executable bench-minimal-frozen
     deepseq,
     ghc-fastboot
   default-language: GHC2021
-  ghc-options: -Wall -O2
+  ghc-options: -Wall -O2 "-with-rtsopts=-V0"
 
 executable bench-process-snapshot
   main-is: Main.hs
@@ -61,10 +74,20 @@ executable bench-process-snapshot
     base >= 4.18 && < 5,
     ghc-fastboot
   default-language: GHC2021
-  ghc-options: -Wall -O2
+  ghc-options: -Wall -O2 "-with-rtsopts=-V0"
 
 executable test-fastboot
   main-is: Main.hs
+  hs-source-dirs: test
+  build-depends:
+    base >= 4.18 && < 5,
+    deepseq,
+    ghc-fastboot
+  default-language: GHC2021
+  ghc-options: -Wall -O2
+
+executable test-heap-region
+  main-is: TestHeapRegion.hs
   hs-source-dirs: test
   build-depends:
     base >= 4.18 && < 5,

@@ -132,7 +132,7 @@ static int fastboot_capture_process(const char *path) {
     SnapshotHeader header;
     memset(&header, 0, sizeof(header));
     header.magic = FASTBOOT_MAGIC;
-    header.version = FASTBOOT_VERSION;
+    header.version = FASTBOOT_VERSION_V1;
     header.flags = SNAPSHOT_FLAG_PROCESS;
     header.n_regions = (uint32_t)n_regions;
     header.n_relocations = 0;
@@ -193,6 +193,54 @@ int fastboot_snapshot_here(const char *path) {
         /* Restored from snapshot — execution resumes here */
         return 1;
     }
+}
+
+/* --------------------------------------------------------------------------
+   snapshotPoint: transparent snapshot point.
+
+   Like Debug.Trace — insert anywhere, no visible effect on the program.
+   First run (no snapshot):  capture process state to <exe>.fastboot.snap,
+                             then _exit(0).
+   Later runs (with embedded or sidecar snapshot): constructor already
+   restored before hs_init() → this function is a no-op.
+
+   The snapshot file can be embedded into the binary at build time:
+     fastboot-embed <exe> <exe>.fastboot.snap
+   -------------------------------------------------------------------------- */
+
+void fastboot_snapshot_point(void) {
+    /* Resolve the binary name (without directory) */
+    char exe_path[4096];
+    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (len < 0) {
+        fprintf(stderr, "fastboot: cannot resolve /proc/self/exe\n");
+        return;
+    }
+    exe_path[len] = '\0';
+
+    /* Extract basename */
+    const char *basename = exe_path;
+    for (const char *p = exe_path; *p; p++)
+        if (*p == '/') basename = p + 1;
+
+    /* Snapshot path: ./<basename>.fastboot.snap (current directory) */
+    char snap_path[4096];
+    snprintf(snap_path, sizeof(snap_path), "%s.fastboot.snap", basename);
+
+    if (fastboot_setjmp(g_snapshot_env) == 0) {
+        /* First call: capture process state */
+        int ret = fastboot_capture_process(snap_path);
+        if (ret != 0) {
+            fprintf(stderr, "fastboot: snapshot capture failed\n");
+            return;
+        }
+
+        fprintf(stderr, "fastboot: snapshot saved to %s\n"
+                        "fastboot: embed with: fastboot-embed %s %s\n",
+                        snap_path, exe_path, snap_path);
+        _exit(0);
+    }
+    /* Restored from snapshot — continue as if nothing happened */
 }
 
 /* Legacy per-expression capture (still used by frozen) */

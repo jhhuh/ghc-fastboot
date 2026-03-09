@@ -7,3 +7,4 @@ result
 *.snapshot
 tools/measure
 tools/fastboot-embed
+result-man

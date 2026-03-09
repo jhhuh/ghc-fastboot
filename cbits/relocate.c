@@ -37,7 +37,7 @@ uint64_t fastboot_get_text_base(void) {
    -------------------------------------------------------------------------- */
 
 void fastboot_apply_relocations(void *snapshot_base,
-                                RelocationEntry *relocs, uint32_t n_relocs,
+                                RelocationEntryV1 *relocs, uint32_t n_relocs,
                                 int64_t code_delta) {
     if (code_delta == 0) return;
 

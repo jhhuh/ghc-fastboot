@@ -224,9 +224,46 @@ static int restore_process_from_fd(int fd, off_t snapshot_start,
    Checks for an embedded process-level snapshot and restores it.
    -------------------------------------------------------------------------- */
 
+/* Try to restore a process snapshot from an fd.
+   Returns 0 on success (does not return), -1 on failure. */
+static int try_restore_fd(int fd, off_t snap_start, off_t file_size) {
+    SnapshotHeader header;
+    if (pread(fd, &header, sizeof(header), snap_start) != sizeof(header))
+        return -1;
+    if (header.magic != FASTBOOT_MAGIC)
+        return -1;
+    if (!(header.flags & SNAPSHOT_FLAG_PROCESS))
+        return -1;
+
+    /* This call does not return on success. */
+    restore_process_from_fd(fd, snap_start, file_size);
+    return -1;  /* restore failed */
+}
+
 __attribute__((constructor(101)))
 void fastboot_early_init(void) {
-    /* Check for embedded snapshot in /proc/self/exe */
+    /* 1. Check for sidecar snapshot file: ./<basename>.fastboot.snap */
+    char exe_path[4096];
+    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (len > 0) {
+        exe_path[len] = '\0';
+        const char *basename = exe_path;
+        for (const char *p = exe_path; *p; p++)
+            if (*p == '/') basename = p + 1;
+        char snap_path[4096];
+        snprintf(snap_path, sizeof(snap_path), "%s.fastboot.snap", basename);
+
+        int sfd = open(snap_path, O_RDONLY);
+        if (sfd >= 0) {
+            off_t snap_size = lseek(sfd, 0, SEEK_END);
+            if (try_restore_fd(sfd, 0, snap_size) < 0)
+                close(sfd);
+            else
+                return;  /* unreachable if restore succeeded */
+        }
+    }
+
+    /* 2. Check for embedded snapshot in /proc/self/exe */
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) return;
 
@@ -248,26 +285,9 @@ void fastboot_early_init(void) {
         return;  /* no embedded snapshot */
     }
 
-    /* Read the snapshot header to check if it's a process snapshot */
-    SnapshotHeader header;
-    if (pread(fd, &header, sizeof(header),
-              (off_t)footer.snapshot_offset) != sizeof(header)) {
+    if (try_restore_fd(fd, (off_t)footer.snapshot_offset, file_size) < 0) {
         close(fd);
-        return;
+        fprintf(stderr, "fastboot: process snapshot restore failed, "
+                        "falling back to normal startup\n");
     }
-
-    if (header.magic != FASTBOOT_MAGIC ||
-        !(header.flags & SNAPSHOT_FLAG_PROCESS)) {
-        close(fd);
-        return;  /* not a process snapshot, let normal startup proceed */
-    }
-
-    /* This is a process-level snapshot — restore it.
-       This call does not return on success. */
-    restore_process_from_fd(fd, (off_t)footer.snapshot_offset, file_size);
-
-    /* If we get here, restore failed */
-    close(fd);
-    fprintf(stderr, "fastboot: process snapshot restore failed, "
-                    "falling back to normal startup\n");
 }

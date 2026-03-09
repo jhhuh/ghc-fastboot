@@ -1,293 +1,445 @@
+#define _GNU_SOURCE
 #include "Rts.h"
+#include "rts/storage/Block.h"
+#include "rts/storage/GC.h"
 #include "fastboot.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
 
-/* Forward declarations of RTS internal functions */
-extern StgCompactNFDataBlock *compactAllocateBlock(
-    Capability *cap, StgWord size, StgCompactNFDataBlock *previous);
-extern StgPtr compactFixupPointers(
-    StgCompactNFData *str, StgClosure *root);
-
-/* RTS info table symbol for clean compact regions */
-extern const StgInfoTable stg_COMPACT_NFDATA_CLEAN_info;
+static inline uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 /* --------------------------------------------------------------------------
-   Restore a closure graph from a snapshot file into a GC-safe compact region.
-   Returns the root closure pointer (tagged), or NULL on failure.
+   Read symbol table from snapshot (variable-length entries)
    -------------------------------------------------------------------------- */
 
-StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
+typedef struct {
+    uint64_t snap_addr;
+    char    *name;
+} LoadedSymbol;
 
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "fastboot_thaw: cannot open %s\n", path);
+static LoadedSymbol *read_symbol_table(FILE *f, uint64_t offset,
+                                       uint32_t n_symbols) {
+    if (n_symbols == 0) return NULL;
+
+    LoadedSymbol *syms = calloc(n_symbols, sizeof(LoadedSymbol));
+    fseek(f, offset, SEEK_SET);
+
+    for (uint32_t i = 0; i < n_symbols; i++) {
+        SymbolEntry entry;
+        if (fread(&entry, sizeof(SymbolEntry), 1, f) != 1) {
+            free(syms);
+            return NULL;
+        }
+        syms[i].snap_addr = entry.snap_addr;
+
+        /* Read name */
+        size_t name_total = entry.name_len + 1;
+        syms[i].name = malloc(name_total);
+        if (fread(syms[i].name, 1, name_total, f) != name_total) {
+            for (uint32_t j = 0; j <= i; j++) free(syms[j].name);
+            free(syms);
+            return NULL;
+        }
+
+        /* Skip padding to 8-byte boundary */
+        size_t entry_size = sizeof(SymbolEntry) + name_total;
+        size_t padded = (entry_size + 7) & ~(size_t)7;
+        size_t pad = padded - entry_size;
+        if (pad > 0) fseek(f, pad, SEEK_CUR);
+    }
+
+    return syms;
+}
+
+static void free_symbols(LoadedSymbol *syms, uint32_t n) {
+    if (!syms) return;
+    for (uint32_t i = 0; i < n; i++) free(syms[i].name);
+    free(syms);
+}
+
+/* --------------------------------------------------------------------------
+   Apply v2 relocations
+   -------------------------------------------------------------------------- */
+
+static int apply_v2_relocations(void *closure_data,
+                                RelocationEntry *relocs, uint32_t n_relocs,
+                                uintptr_t load_base,
+                                uint64_t target_va,
+                                int64_t code_delta,
+                                LoadedSymbol *syms, uint32_t n_symbols,
+                                int hash_matches) {
+    for (uint32_t i = 0; i < n_relocs; i++) {
+        RelocationEntry *r = &relocs[i];
+        uint64_t *slot = (uint64_t *)((uint8_t *)closure_data + r->offset);
+
+        switch (r->type) {
+        case RELOC_INTERNAL:
+        {
+            if (load_base == target_va) {
+                /* Mapped at target_va — pointer already correct, skip */
+            } else if (target_va != 0) {
+                /* Fixed VA mode but different address: single add */
+                *slot = (uint64_t)((int64_t)*slot + (int64_t)(load_base - target_va));
+            } else {
+                /* Legacy buffer-relative mode */
+                uintptr_t raw = (uintptr_t)*slot;
+                uintptr_t tag = raw & TAG_MASK;
+                uintptr_t off = raw & ~(uintptr_t)TAG_MASK;
+                *slot = (uint64_t)(load_base + off + tag);
+            }
+            break;
+        }
+
+        case RELOC_CODE_PTR:
+        case RELOC_STATIC:
+        {
+            if (code_delta == 0) {
+                /* Same text base — pointer already correct, skip */
+            } else if (hash_matches) {
+                /* Same binary, different base — single add.
+                   Tag bits preserved: code_delta is page-aligned. */
+                *slot = (uint64_t)((int64_t)*slot + code_delta);
+            } else {
+                /* Different binary — resolve via symbol table */
+                if (r->symbol_idx >= n_symbols) {
+                    fprintf(stderr, "fastboot_thaw: reloc %u: bad symbol_idx %u\n",
+                            i, r->symbol_idx);
+                    return -1;
+                }
+                const char *name = syms[r->symbol_idx].name;
+                void *resolved = dlsym(RTLD_DEFAULT, name);
+                if (!resolved) {
+                    fprintf(stderr, "fastboot_thaw: cannot resolve symbol '%s'\n",
+                            name);
+                    return -1;
+                }
+                uintptr_t tag = (uintptr_t)*slot & TAG_MASK;
+                *slot = (uint64_t)((uintptr_t)resolved | tag);
+            }
+            break;
+        }
+
+        default:
+            fprintf(stderr, "fastboot_thaw: unknown reloc type %u\n", r->type);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+   mblock_address_space: the RTS pre-reserves a 1TB VA range at startup.
+   HEAP_ALLOCED(p) is just a range check: begin <= p < end.
+   We mmap within this range so the GC recognizes our closures.
+   -------------------------------------------------------------------------- */
+
+/* mblock_address_range declared in fastboot.h (guarded by RTS_H) */
+
+/* --------------------------------------------------------------------------
+   Initialize bdescr entries for manually-mmap'd megablocks.
+   Bdescr(p) computes the bdescr address from pointer arithmetic,
+   expecting them at the start of each megablock.
+   -------------------------------------------------------------------------- */
+
+/* Initialize bdescr for every block within every megablock.
+   The GC uses Bdescr(p) which routes to the megablock containing p.
+   Each block's bdescr must have valid flags/gen so the GC doesn't crash.
+   We treat each megablock as a separate large object linked into
+   oldest_gen->large_objects for simplicity. */
+static void init_manual_bdescrs(void *mblock_base, StgWord n_mblocks,
+                                StgWord total_data_size) {
+    (void)total_data_size;
+    for (StgWord m = 0; m < n_mblocks; m++) {
+        void *mblock = (char *)mblock_base + m * MBLOCK_SIZE;
+        StgWord n_blks = (m == 0) ? BLOCKS_PER_MBLOCK : (MBLOCK_SIZE / BLOCK_SIZE);
+        StgPtr data_start = (m == 0) ? FIRST_BLOCK(mblock) : (StgPtr)mblock;
+
+        /* Zero the entire bdescr array for this megablock */
+        memset(mblock, 0, (m == 0) ? FIRST_BLOCK_OFF : (n_blks * BDESCR_SIZE));
+
+        /* Initialize the head bdescr (block 0) — represents the whole megablock */
+        bdescr *head = Bdescr(data_start);
+        head->start = data_start;
+        head->free = (StgPtr)((char *)data_start + n_blks * BLOCK_SIZE);
+        head->blocks = n_blks;
+        head->flags = BF_LARGE | BF_PINNED;
+        head->gen_no = oldest_gen->no;
+        head->gen = oldest_gen;
+
+        /* Initialize remaining bdescrs in this megablock to point at head.
+           GC may call Bdescr(p) for any p in any block — needs valid data. */
+        for (StgWord b = 1; b < n_blks; b++) {
+            StgPtr blk = (StgPtr)((char *)data_start + b * BLOCK_SIZE);
+            bdescr *bd = Bdescr(blk);
+            bd->start = data_start;    /* same start as head */
+            bd->blocks = 0;            /* signals "part of a larger group" */
+            bd->flags = BF_LARGE | BF_PINNED;
+            bd->gen_no = oldest_gen->no;
+            bd->gen = oldest_gen;
+        }
+
+        /* Link each megablock as a separate large object */
+        dbl_link_onto(head, &oldest_gen->large_objects);
+    }
+}
+
+/* --------------------------------------------------------------------------
+   Common: GC setup + tag root pointer
+   -------------------------------------------------------------------------- */
+
+static StgClosure *finalize_thaw(void *mblock_base, StgWord n_mblocks,
+                                 StgPtr dest, StgWord data_size,
+                                 int64_t code_delta, int64_t va_delta) {
+    init_manual_bdescrs(mblock_base, n_mblocks, data_size);
+
+    StgWord n_blocks = (data_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    StgWord size_w = (data_size + sizeof(StgWord) - 1) / sizeof(StgWord);
+    oldest_gen->n_large_blocks += n_blocks;
+    oldest_gen->n_large_words += size_w;
+    getStablePtr((StgPtr)dest);
+
+    fprintf(stderr, "fastboot_thaw: %lu bytes at %p (heap %lx-%lx), "
+            "code_delta=%ld, va_delta=%ld\n",
+            (unsigned long)data_size, (void *)dest,
+            (unsigned long)mblock_address_space.begin,
+            (unsigned long)mblock_address_space.end,
+            (long)code_delta, (long)va_delta);
+
+    /* Tag the root pointer */
+    StgClosure *root = (StgClosure *)dest;
+    const StgInfoTable *rinfo = get_itbl(root);
+    StgWord rtag = 0;
+    if (rinfo->type >= CONSTR && rinfo->type <= CONSTR_NOCAF) {
+        StgHalfWord con_tag = GET_TAG(root);
+        rtag = ((StgWord)con_tag < TAG_MASK) ? con_tag + 1 : TAG_MASK;
+    }
+    return (StgClosure *)((uintptr_t)root + rtag);
+}
+
+/* --------------------------------------------------------------------------
+   Embedded thaw: mremap from ELF section to target_va (zero copy)
+   The ELF loader already mapped the fastboot section into our address space.
+   mremap(MREMAP_FIXED) moves page table entries — no page faults, no I/O.
+   -------------------------------------------------------------------------- */
+
+/* Linker-generated symbol at the start of the fastboot ELF section */
+extern char _fastboot_section_anchor[] __attribute__((weak));
+
+static StgClosure *thaw_from_section(void) {
+    uint64_t t0 = now_ns(), t1, t2, t3, t4, t5;
+
+    if (!_fastboot_section_anchor) return NULL;
+
+    /* Check if section contains valid snapshot data */
+    SnapshotHeaderV2 *header = (SnapshotHeaderV2 *)_fastboot_section_anchor;
+    if (header->magic != FASTBOOT_MAGIC || header->version != FASTBOOT_VERSION_V2)
+        return NULL;
+
+    StgWord data_size = header->closure_data_size;
+    StgWord total_needed = data_size + FIRST_BLOCK_OFF;
+    StgWord n_mblocks = (total_needed + MBLOCK_SIZE - 1) / MBLOCK_SIZE;
+    void *mblock_base = (void *)(header->target_va - FIRST_BLOCK_OFF);
+    StgPtr dest = FIRST_BLOCK(mblock_base);
+
+    /* Source: closure data within the ELF-loaded section */
+    void *src = _fastboot_section_anchor + header->closure_data_offset;
+    size_t remap_size = (data_size + 4095) & ~(size_t)4095;
+
+    t1 = now_ns();
+
+    /* mmap anonymous over entire target region (for bdescr area) */
+    void *mapped = mmap(mblock_base, n_mblocks * MBLOCK_SIZE,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1, 0);
+    if (mapped == MAP_FAILED) {
+        fprintf(stderr, "fastboot_thaw: mmap anon at %p failed: %s\n",
+                mblock_base, strerror(errno));
         return NULL;
     }
 
-    /* Read header */
-    SnapshotHeader header;
-    if (fread(&header, sizeof(header), 1, f) != 1) goto fail;
-    if (header.magic != FASTBOOT_MAGIC) {
-        fprintf(stderr, "fastboot_thaw: bad magic in %s\n", path);
-        goto fail;
+    t2 = now_ns();
+
+    /* mremap: move ELF-loaded pages to target_va.
+       MREMAP_DONTUNMAP keeps source mapped (avoids SIGSEGV if linker
+       references the section later). The moved pages are already resident. */
+    void *remapped = mremap(src, remap_size, remap_size,
+                            MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+                            dest);
+    if (remapped == MAP_FAILED) {
+        fprintf(stderr, "fastboot_thaw: mremap %p -> %p (%zu) failed: %s\n",
+                src, (void *)dest, remap_size, strerror(errno));
+        /* Fall back to memcpy if mremap fails (e.g. kernel < 5.7) */
+        memcpy(dest, src, data_size);
     }
 
-    /* Read region (just one for now) */
-    SnapshotRegion region;
-    if (fread(&region, sizeof(region), 1, f) != 1) goto fail;
+    /* Make writable (mremap preserves original protection, section may be RW already) */
+    mprotect(dest, remap_size, PROT_READ | PROT_WRITE);
 
-    /* Read relocation table */
-    RelocationEntry *relocs = NULL;
-    if (header.n_relocations > 0) {
-        relocs = malloc(header.n_relocations * sizeof(RelocationEntry));
-        if (fread(relocs, sizeof(RelocationEntry), header.n_relocations, f)
-            != header.n_relocations) {
+    t3 = now_ns();
+
+    /* Same binary → code_delta=0, fixed VA → va_delta=0, zero relocations */
+    uint64_t runtime_text_base = fastboot_get_text_base();
+    int64_t code_delta = (header->snap_text_base != 0)
+        ? (int64_t)(runtime_text_base - header->snap_text_base) : 0;
+    int64_t va_delta = (int64_t)((uintptr_t)dest - header->target_va);
+
+    if ((va_delta != 0 || code_delta != 0) && header->n_relocations > 0) {
+        /* Relocations from in-memory section data (no file I/O) */
+        RelocationEntry *relocs = (RelocationEntry *)
+            (_fastboot_section_anchor + header->reloc_table_offset);
+        int rc = apply_v2_relocations(dest, relocs, header->n_relocations,
+                                      (uintptr_t)dest, header->target_va,
+                                      code_delta, NULL, 0, /*hash_matches=*/1);
+        if (rc != 0) {
+            munmap(mapped, n_mblocks * MBLOCK_SIZE);
+            return NULL;
+        }
+    }
+
+    t4 = now_ns();
+
+    StgClosure *result = finalize_thaw(mblock_base, n_mblocks, dest, data_size,
+                                       code_delta, va_delta);
+
+    t5 = now_ns();
+
+    fprintf(stderr, "fastboot_thaw: section mremap %p -> %p, "
+            "code_delta=%ld, va_delta=%ld\n"
+            "  setup=%.3fms mmap=%.3fms mremap+prot=%.3fms reloc=%.3fms bdescr=%.3fms total=%.3fms\n",
+            src, (void *)dest, (long)code_delta, (long)va_delta,
+            (t1-t0)/1e6, (t2-t1)/1e6, (t3-t2)/1e6, (t4-t3)/1e6, (t5-t4)/1e6, (t5-t0)/1e6);
+
+    return result;
+}
+
+/* --------------------------------------------------------------------------
+   Find embedded snapshot via EmbedFooter at end of /proc/self/exe.
+   -------------------------------------------------------------------------- */
+
+static int find_embedded_snapshot(int fd, uint64_t *out_offset) {
+    off_t file_size = lseek(fd, 0, SEEK_END);
+    if (file_size < (off_t)sizeof(EmbedFooter)) return -1;
+
+    EmbedFooter footer;
+    lseek(fd, file_size - (off_t)sizeof(EmbedFooter), SEEK_SET);
+    if (read(fd, &footer, sizeof(footer)) != sizeof(footer)) return -1;
+    if (footer.magic != FASTBOOT_MAGIC) return -1;
+
+    *out_offset = footer.snapshot_offset;
+    return 0;
+}
+
+/* Thaw from an fd at a given snapshot offset (works for both embedded and file) */
+static StgClosure *thaw_from_fd(int fd, uint64_t snap_offset) {
+    SnapshotHeaderV2 header;
+    lseek(fd, snap_offset, SEEK_SET);
+    if (read(fd, &header, sizeof(header)) != sizeof(header)) return NULL;
+    if (header.magic != FASTBOOT_MAGIC || header.version != FASTBOOT_VERSION_V2) return NULL;
+
+    StgWord data_size = header.closure_data_size;
+    StgWord total_needed = data_size + FIRST_BLOCK_OFF;
+    StgWord n_mblocks = (total_needed + MBLOCK_SIZE - 1) / MBLOCK_SIZE;
+    void *mblock_base = (void *)(header.target_va - FIRST_BLOCK_OFF);
+    StgPtr dest = FIRST_BLOCK(mblock_base);
+
+    /* mmap anonymous over entire region (for bdescr area) */
+    void *mapped = mmap(mblock_base, n_mblocks * MBLOCK_SIZE,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1, 0);
+    if (mapped == MAP_FAILED) {
+        fprintf(stderr, "fastboot_thaw: mmap anon at %p failed: %s\n",
+                mblock_base, strerror(errno));
+        return NULL;
+    }
+
+    /* mmap closure data (CoW, lazy page-in) */
+    uint64_t file_data_off = snap_offset + header.closure_data_offset;
+    void *file_mapped = mmap(dest, data_size,
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_FIXED,
+                             fd, file_data_off);
+    if (file_mapped == MAP_FAILED) {
+        fprintf(stderr, "fastboot_thaw: mmap data at %p failed: %s\n",
+                (void *)dest, strerror(errno));
+        munmap(mapped, n_mblocks * MBLOCK_SIZE);
+        return NULL;
+    }
+
+    /* Apply relocations if needed */
+    uint64_t runtime_text_base = fastboot_get_text_base();
+    int64_t code_delta = (header.snap_text_base != 0)
+        ? (int64_t)(runtime_text_base - header.snap_text_base) : 0;
+    int64_t va_delta = (int64_t)((uintptr_t)dest - header.target_va);
+
+    if ((va_delta != 0 || code_delta != 0) && header.n_relocations > 0) {
+        RelocationEntry *relocs = malloc(header.n_relocations * sizeof(RelocationEntry));
+        lseek(fd, snap_offset + header.reloc_table_offset, SEEK_SET);
+        ssize_t expected = (ssize_t)(header.n_relocations * sizeof(RelocationEntry));
+        if (read(fd, relocs, expected) != expected) {
             free(relocs);
-            goto fail;
+            munmap(mapped, n_mblocks * MBLOCK_SIZE);
+            return NULL;
         }
-    }
-
-    /* Read closure data into a temporary buffer */
-    uint8_t *temp_buf = malloc(header.uncompressed_size);
-    if (!temp_buf) {
-        fprintf(stderr, "fastboot_thaw: malloc failed for %lu bytes\n",
-                (unsigned long)header.uncompressed_size);
+        int rc = apply_v2_relocations(dest, relocs, header.n_relocations,
+                                      (uintptr_t)dest, header.target_va,
+                                      code_delta, NULL, 0, /*hash_matches=*/1);
         free(relocs);
-        goto fail;
-    }
-
-    fseek(f, header.data_offset, SEEK_SET);
-    if (fread(temp_buf, 1, header.uncompressed_size, f) != header.uncompressed_size) {
-        free(temp_buf);
-        free(relocs);
-        goto fail;
-    }
-
-    fclose(f);
-    f = NULL;
-
-    /* -----------------------------------------------------------------------
-       ASLR relocation: adjust code/data pointers by code_delta.
-
-       This MUST happen BEFORE the internal pointer fixup below, because
-       the fixup loop calls get_itbl(p) which dereferences info table
-       pointers — those pointers are invalid until relocated.
-       ----------------------------------------------------------------------- */
-    {
-        uint64_t runtime_text_base = fastboot_get_text_base();
-        int64_t code_delta = 0;
-
-        // Guard against old snapshots where text_base was not set
-        if (header.text_base != 0) {
-            code_delta = (int64_t)(runtime_text_base - header.text_base);
-        }
-
-        if (code_delta != 0) {
-            fprintf(stderr, "fastboot_thaw: applying code_delta=%ld "
-                    "(snapshot_base=0x%lx runtime_base=0x%lx)\n",
-                    code_delta, header.text_base, runtime_text_base);
-        }
-
-        fastboot_apply_relocations(temp_buf, relocs, header.n_relocations, code_delta);
-    }
-
-    free(relocs);
-    relocs = NULL;
-
-    /* -----------------------------------------------------------------------
-       Allocate a compact region block and set up the compact header.
-
-       Memory layout of the first block:
-         [ StgCompactNFDataBlock | StgCompactNFData | ... closure data ... ]
-
-       compactAllocateBlock(cap, size, NULL) allocates BLOCK_ROUND_UP(size)
-       bytes starting at the block base.  The size must include ALL data
-       from the block base: the StgCompactNFDataBlock header, the
-       StgCompactNFData closure, and the user closure data.
-       ----------------------------------------------------------------------- */
-    StgWord data_size = sizeof(StgCompactNFDataBlock)
-                      + sizeof(StgCompactNFData)
-                      + header.uncompressed_size;
-    StgCompactNFDataBlock *block = compactAllocateBlock(cap, data_size, NULL);
-
-    /* Set up the StgCompactNFData closure right after the block header */
-    StgCompactNFData *str = (StgCompactNFData *)
-        ((StgWord)block + sizeof(StgCompactNFDataBlock));
-
-    /* The closure data goes right after the compact header */
-    void *data_base = (void *)((StgWord)str + sizeof(StgCompactNFData));
-
-    /* Copy closure data into the compact region */
-    memcpy(data_base, temp_buf, header.uncompressed_size);
-    free(temp_buf);
-    temp_buf = NULL;
-
-    /* -----------------------------------------------------------------------
-       Fix internal pointers.
-
-       Pointer fields in the buffer are buffer-relative offsets (possibly
-       with tag bits). Convert them to absolute addresses using data_base.
-
-       Heuristic: if a pointer field's untagged value < uncompressed_size,
-       it's a buffer-relative offset. Otherwise it's an external pointer.
-       ----------------------------------------------------------------------- */
-
-// Fix a single pointer field: offset|tag -> (data_base+offset)|tag
-#define FIX_PTR_FIELD(field_ptr) do {                                      \
-    uintptr_t _raw = (uintptr_t)(*(field_ptr));                            \
-    uintptr_t _tag = _raw & TAG_MASK;                                      \
-    uintptr_t _off = _raw & ~(uintptr_t)TAG_MASK;                         \
-    if (_off < header.uncompressed_size) {                                 \
-        *(field_ptr) = (StgClosure *)((uintptr_t)data_base + _off + _tag); \
-    }                                                                      \
-} while(0)
-
-    {
-        size_t pos = 0;
-        while (pos < header.uncompressed_size) {
-            StgClosure *p = (StgClosure *)((uint8_t *)data_base + pos);
-            const StgInfoTable *info = get_itbl(p);
-            uint32_t type = info->type;
-            size_t size = (size_t)closure_sizeW(p) * sizeof(StgWord);
-
-            if (size == 0) break;  /* safety: avoid infinite loop */
-
-            switch (type) {
-            case CONSTR: case CONSTR_1_0: case CONSTR_2_0: case CONSTR_1_1:
-            case FUN: case FUN_1_0: case FUN_2_0: case FUN_1_1: case FUN_STATIC:
-            {
-                uint32_t ptrs = info->layout.payload.ptrs;
-                for (uint32_t i = 0; i < ptrs; i++) {
-                    FIX_PTR_FIELD(&p->payload[i]);
-                }
-                break;
-            }
-
-            case THUNK: case THUNK_1_0: case THUNK_2_0: case THUNK_1_1:
-            case THUNK_STATIC:
-            {
-                StgThunk *t = (StgThunk *)p;
-                uint32_t ptrs = info->layout.payload.ptrs;
-                for (uint32_t i = 0; i < ptrs; i++) {
-                    FIX_PTR_FIELD(&t->payload[i]);
-                }
-                break;
-            }
-
-            case THUNK_SELECTOR:
-            {
-                StgSelector *sel = (StgSelector *)p;
-                FIX_PTR_FIELD(&sel->selectee);
-                break;
-            }
-
-            case AP:
-            {
-                StgAP *ap = (StgAP *)p;
-                FIX_PTR_FIELD(&ap->fun);
-                break;
-            }
-
-            case PAP:
-            {
-                StgPAP *pap = (StgPAP *)p;
-                FIX_PTR_FIELD(&pap->fun);
-                break;
-            }
-
-            case AP_STACK:
-            {
-                StgAP_STACK *aps = (StgAP_STACK *)p;
-                FIX_PTR_FIELD(&aps->fun);
-                break;
-            }
-
-            case MUT_ARR_PTRS_FROZEN_DIRTY: case MUT_ARR_PTRS_FROZEN_CLEAN:
-            {
-                StgMutArrPtrs *arr = (StgMutArrPtrs *)p;
-                for (StgWord i = 0; i < arr->ptrs; i++) {
-                    FIX_PTR_FIELD(&arr->payload[i]);
-                }
-                break;
-            }
-
-            case SMALL_MUT_ARR_PTRS_FROZEN_DIRTY: case SMALL_MUT_ARR_PTRS_FROZEN_CLEAN:
-            {
-                StgSmallMutArrPtrs *arr = (StgSmallMutArrPtrs *)p;
-                for (StgWord i = 0; i < arr->ptrs; i++) {
-                    FIX_PTR_FIELD(&arr->payload[i]);
-                }
-                break;
-            }
-
-            default:
-                break;
-            }
-
-            pos += size;
+        if (rc != 0) {
+            munmap(mapped, n_mblocks * MBLOCK_SIZE);
+            return NULL;
         }
     }
 
-#undef FIX_PTR_FIELD
+    return finalize_thaw(mblock_base, n_mblocks, dest, data_size,
+                         code_delta, va_delta);
+}
 
-    /* -----------------------------------------------------------------------
-       Initialize the compact region metadata.
+/* --------------------------------------------------------------------------
+   File thaw: mmap from snapshot file into RTS heap range
+   -------------------------------------------------------------------------- */
 
-       compactFixupPointers expects:
-       - block->owner != NULL (so fixup_late sets nursery correctly)
-       - block->next == NULL (already set by compactAllocateBlock)
-       - block->self == block (already set, so no pointer adjustment needed)
-       - str to be a valid StgCompactNFData with header.info set
-       ----------------------------------------------------------------------- */
+StgClosure *fastboot_thaw_closure(Capability *cap, const char *path) {
+    (void)cap;
+    StgClosure *result;
 
-    /* Initialize the StgCompactNFData closure */
-    SET_HDR((StgClosure *)str, (StgInfoTable *)&stg_COMPACT_NFDATA_CLEAN_info, CCS_SYSTEM);
-    str->totalW = 0;     /* fixup_late will recalculate */
-    str->autoBlockW = 0;
-    str->hp = NULL;      /* fixup_late will set */
-    str->hpLim = NULL;   /* fixup_late will set */
-    str->nursery = NULL;  /* fixup_late will set */
-    str->last = NULL;     /* fixup_early will set */
-    str->hash = NULL;
-    str->result = (StgClosure *)data_base;  /* root closure */
-    str->link = NULL;
+    /* Try ELF section first (zero page faults — data already in memory) */
+    result = thaw_from_section();
+    if (result) return result;
 
-    /* Set block ownership — fixup_late checks this is non-NULL */
-    block->owner = str;
-
-    /* Root closure is at data_base */
-    StgClosure *root = (StgClosure *)data_base;
-
-    /* -----------------------------------------------------------------------
-       Call compactFixupPointers to finalize the compact region.
-
-       This function:
-       1. fixup_early: finds the last block (trivial, we have one block)
-       2. maybe_fixup_internal_pointers: skipped because block->self == block
-       3. fixup_late: sets up nursery/hp/hpLim/totalW, sets block->owner = str
-       4. Moves block from g0->compact_blocks_in_import to g0->compact_objects
-
-       After this call, the GC knows about our block and treats it as opaque
-       (BF_COMPACT flag). No segfault when GC encounters pointers into it.
-       ----------------------------------------------------------------------- */
-    compactFixupPointers(str, root);
-
-    /* Tag the root pointer for GHC's pointer tagging convention:
-       constructors get tag = min(con_tag+1, TAG_MASK). */
-    {
-        const StgInfoTable *rinfo = get_itbl(root);
-        StgWord rtag = 0;
-        if (rinfo->type >= CONSTR && rinfo->type <= CONSTR_NOCAF) {
-            StgHalfWord con_tag = GET_TAG(root);  /* constructor tag from info table */
-            rtag = ((StgWord)con_tag < TAG_MASK) ? con_tag + 1 : TAG_MASK;
+    /* Try EmbedFooter at end of /proc/self/exe */
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd >= 0) {
+        uint64_t embed_off;
+        if (find_embedded_snapshot(fd, &embed_off) == 0) {
+            result = thaw_from_fd(fd, embed_off);
+            close(fd);
+            return result;
         }
-        return (StgClosure *)((uintptr_t)root + rtag);
+        close(fd);
     }
 
-fail:
-    if (f) fclose(f);
-    return NULL;
+    /* Fall back to standalone snapshot file */
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "fastboot_thaw: cannot open %s: %s\n",
+                path, strerror(errno));
+        return NULL;
+    }
+    result = thaw_from_fd(fd, 0);
+    close(fd);
+    return result;
 }
